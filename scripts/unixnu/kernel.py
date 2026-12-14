@@ -83,7 +83,7 @@ def toolchain_path(path=None):
     return os.pathsep.join(extra + [path if path is not None else os.environ.get('PATH', '')])
 
 
-def linux_env(ctx):
+def linux_env(ctx, base=None):
     """Environment of the kernel step on a Linux host, with the toolchain of scripts/linux/setup-toolchain.py.
 
     The xcrun shim answers every --sdk query with the fakeroot this build makes. The target is plain arm64 for
@@ -99,13 +99,41 @@ def linux_env(ctx):
         if not path.exists():
             raise Error(f'{path} missing; run "sudo scripts/linux/setup-toolchain.py {toolchain}"')
     fakeroot = ctx.tree / '.cache/fakeroot'
+    # Resolved the way kernel_target.py does, from the same profiles, so the wrapper's
+    # triple and the builders' -mios-version-min agree.
+    base = base or {}
+    profile = ctx.board.get('os', {}) if ctx.schema_version == 2 else {}
+    # The profile wins: kernel_env() writes the same values later, so reading them back
+    # from base could only reintroduce a default.
+    arch = profile.get('arch') or (
+        load_toml(ctx.profile_roots['arch'] / 'profile.toml').get('arch', {}).get('name', 'arm64')
+        if ctx.schema_version == 2 else 'arm64')
+    ios_version = profile.get('ios_version') or '17.0'
     return {'PATH': os.pathsep.join([str(clt / 'bin'), str(toolchain / 'bin'), os.environ.get('PATH', '')]),
             'LC_ALL': 'C', 'CLT_PREFIX': str(clt), 'XCTOOLCHAIN_PREFIX': str(xctoolchain),
             'XNU_TOOLCHAIN_BIN': f'{clt / "bin"} {xctoolchain / "bin"}',
             'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '17.0',
             'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),
-            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64-apple-ios17.0',
-            'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',
+            # The triple must agree with the profile: the archive and component builders pass
+            # -mios-version-min=<profile>, and clang makes a triple that disagrees a -Werror
+            # (-Woverriding-option), which stops the first component.
+            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'),
+            'DARWIN_TRIPLE': f'{arch}-apple-ios{ios_version}',
+            # Apple clang predefines __ARM_ARCH_8_2__..8_5__ for -mcpu=apple-a14; upstream clang does
+            # not, and os/atomic_private.h reads __ARM_ARCH_8_2__ to pick the CAS form of
+            # os_atomic_rmw_loop() over LL/SC. Without it sched_clutch.c stops on
+            # "Expecting CAS implementation of os_atomic_rmw_loop()". The same macros make
+            # -fptrauth-function-pointer-type-discrimination (opt-in upstream, on for -mkernel in
+            # Apple clang) match the codegen the macOS kernel is built with.
+            # -march=armv8.4-a: the assembler refuses `mrs x, DIT` (cswitch.s) below
+            # ARMv8.4 even when __ARM_ARCH_8_4__ is defined by hand. Apple clang gets the
+            # same effect from -mcpu=apple-a14, which the kernel's own build passes only
+            # through Xcode's toolchain.
+            'CROSS_EXTRA_FLAGS': ('-march=armv8.4-a '
+                                  '-fptrauth-function-pointer-type-discrimination '
+                                  '-mllvm -disable-atexit-based-global-dtor-lowering '
+                                  '-D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 '
+                                  '-D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1'),
             'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global'}
 
 
@@ -247,7 +275,7 @@ def build(ctx, modules):
     if platform.system() == 'Linux':
         for name in ('git', 'make', 'cmake', 'ninja', 'unifdef'):
             tool(name, 'run sudo scripts/linux/setup-toolchain.py')
-        env.update(linux_env(ctx))
+        env.update(linux_env(ctx, env))
     else:
         for name in ('git', 'make', 'clang', 'cmake', 'ninja', 'unifdef'):
             tool(name, 'brew install ' + name)
