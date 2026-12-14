@@ -31,7 +31,7 @@ BOOTSTRAP_CMDS_TAG = 'bootstrap_cmds-138'
 IIG_PORT_COMMIT = 'ea6d147d668ca15d490da638012243fcd705f30d'
 LZFSE_COMMIT = 'e634ca58b4821d9f3d560cdc6df5dec02ffc93fd'
 CLT_SHIMS = ('clang', 'clang++', 'cc', 'install', 'gm4')
-USR_BIN_SHIMS = ('xcrun', 'plutil', 'codesign')
+USR_BIN_SHIMS = ('xcrun', 'plutil', 'codesign', 'brew')
 COMMON_PACKAGES = ['git', 'patch', 'flex', 'bison', 'bzip2', 'cpio', 'rsync', 'curl',
                    'wget', 'ca-certificates', 'tcsh', 'unifdef', 'cmake', 'clang', 'lld', 'mtools']
 PACKAGES = {
@@ -215,6 +215,11 @@ def llvm(prefix, work, jobs, host):
         src = work / 'llvm-project'
         git_checkout(src, 'https://github.com/llvm/llvm-project', LLVM_COMMIT)
         run(['git', '-C', src, 'apply', HERE / 'llvm-xnu-builtin-type.patch'])
+        # The macOS 27 XNU headers spell __ptrauth() with Apple's fourth argument,
+        # "authenticates-null-values". PointerAuthQualifier already carries the bit, so
+        # this only widens the parser and maps the flag; without it the whole kernel
+        # stops at bsd/sys/ucred.h and osfmk/ipc/ipc_port.h.
+        run(['git', '-C', src, 'apply', HERE / 'ptrauth-4arg.patch'])
         run(['cmake', '-G', 'Ninja', '-S', src / 'llvm', '-B', src / 'build',
              '-DLLVM_ENABLE_PROJECTS=clang', '-DLLVM_TARGETS_TO_BUILD=AArch64',
              '-DCMAKE_BUILD_TYPE=Release', '-DLLVM_ENABLE_ASSERTIONS=ON',
@@ -222,7 +227,11 @@ def llvm(prefix, work, jobs, host):
              '-DCLANG_ENABLE_STATIC_ANALYZER=OFF', '-DCLANG_ENABLE_ARCMT=OFF', '-DLLVM_PARALLEL_LINK_JOBS=1',
              f'-DCMAKE_C_COMPILER={host.cc}', f'-DCMAKE_CXX_COMPILER={host.cxx}',
              f'-DCMAKE_INSTALL_PREFIX={prefix / "llvm"}'])
-        run(['ninja', '-C', src / 'build', f'-j{jobs}', 'install-clang', 'install-clang-resource-headers'])
+        # llvm-objcopy too: the storage and adreno recipes drop __DATA,__mod_init_func
+        # from a Mach-O object, and Ubuntu's llvm-objcopy rejects that on Mach-O. This
+        # one is the same revision as clang and does it.
+        run(['ninja', '-C', src / 'build', f'-j{jobs}', 'install-clang', 'install-clang-resource-headers',
+             'install-llvm-objcopy'])
         shutil.rmtree(src)
     if not has_xnu_builtins([clang, '-target', 'arm64e-apple-macos26.0']):
         sys.exit(f'{clang} has no __builtin_xnu_type_summary')

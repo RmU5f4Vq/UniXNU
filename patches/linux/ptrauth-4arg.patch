@@ -1,0 +1,120 @@
+diff --git a/clang/include/clang/Basic/Attr.td b/clang/include/clang/Basic/Attr.td
+index 61ef3fb61..70d51aef8 100644
+--- a/clang/include/clang/Basic/Attr.td
++++ b/clang/include/clang/Basic/Attr.td
+@@ -3834,9 +3834,13 @@ def ObjCRequiresPropertyDefs : InheritableAttr {
+ 
+ def PointerAuth : TypeAttr {
+   let Spellings = [CustomKeyword<"__ptrauth">];
++  // The fourth argument is Apple's flag string ("authenticates-null-values").
++  // Upstream models the resulting bit in PointerAuthQualifier already, so this
++  // only widens what the parser accepts; SemaType.cpp maps it.
+   let Args = [IntArgument<"Key">,
+               BoolArgument<"AddressDiscriminated", 1>,
+-              IntArgument<"ExtraDiscriminator", 1>];
++              IntArgument<"ExtraDiscriminator", 1>,
++              StringArgument<"Flag", 1>];
+   let Documentation = [PtrAuthDocs];
+ }
+ 
+@@ -5539,3 +5543,29 @@ def Personality : InheritableAttr {
+   let Subjects = SubjectList<[Function]>;
+   let Documentation = [PersonalityDocs];
+ }
++
++def XnuUsageSemantics : InheritableAttr {
++  let Spellings = [Clang<"xnu_usage_semantics">];
++  let Args = [StringArgument<"Kind0">, StringArgument<"Kind1", 1>];
++  let Documentation = [Undocumented];
++  let AdditionalMembers = [{
++    /// The KT_GRANULE_* encoding (see clang/AST/XnuTypeSignature.h) that this
++    /// annotation forces for the annotated typedef or field.
++    unsigned getGranuleKind() const {
++      bool IsPointer = false, IsData = false;
++      for (llvm::StringRef S : {getKind0(), getKind1()}) {
++        if (S == "pointer")
++          IsPointer = true;
++        else if (S == "data")
++          IsData = true;
++      }
++      if (IsPointer && IsData)
++        return 4; // KT_GRANULE_DUAL
++      if (IsPointer)
++        return 1; // KT_GRANULE_POINTER
++      if (IsData)
++        return 2; // KT_GRANULE_DATA
++      return 0;   // KT_GRANULE_PADDING
++    }
++  }];
++}
+diff --git a/clang/lib/Parse/ParseDecl.cpp b/clang/lib/Parse/ParseDecl.cpp
+index 1d3789a10..644e89338 100644
+--- a/clang/lib/Parse/ParseDecl.cpp
++++ b/clang/lib/Parse/ParseDecl.cpp
+@@ -3200,7 +3200,11 @@ void Parser::ParsePtrauthQualifier(ParsedAttributes &Attrs) {
+   T.consumeClose();
+   SourceLocation EndLoc = T.getCloseLocation();
+ 
+-  if (ArgExprs.empty() || ArgExprs.size() > 3) {
++  // Apple clang accepts a fourth argument naming a flag: the macOS 27 kernel
++  // headers spell `__ptrauth(key, 1, disc, "authenticates-null-values")`.
++  // HandlePtrAuthQualifier maps it to PointerAuthQualifier's
++  // AuthenticatesNullValues bit, which upstream already models.
++  if (ArgExprs.empty() || ArgExprs.size() > 4) {
+     Diag(KwLoc, diag::err_ptrauth_qualifier_bad_arg_count);
+     return;
+   }
+diff --git a/clang/lib/Sema/SemaType.cpp b/clang/lib/Sema/SemaType.cpp
+index 9de4f12aa..ddf4dc3c1 100644
+--- a/clang/lib/Sema/SemaType.cpp
++++ b/clang/lib/Sema/SemaType.cpp
+@@ -8659,8 +8659,8 @@ static void HandleNeonVectorTypeAttr(QualType &CurType, const ParsedAttr &Attr,
+ static void HandlePtrAuthQualifier(ASTContext &Ctx, QualType &T,
+                                    const ParsedAttr &Attr, Sema &S) {
+ 
+-  assert((Attr.getNumArgs() > 0 && Attr.getNumArgs() <= 3) &&
+-         "__ptrauth qualifier takes between 1 and 3 arguments");
++  assert((Attr.getNumArgs() > 0 && Attr.getNumArgs() <= 4) &&
++         "__ptrauth qualifier takes between 1 and 4 arguments");
+   Expr *KeyArg = Attr.getArgAsExpr(0);
+   Expr *IsAddressDiscriminatedArg =
+       Attr.getNumArgs() >= 2 ? Attr.getArgAsExpr(1) : nullptr;
+@@ -8707,10 +8707,37 @@ static void HandlePtrAuthQualifier(ASTContext &Ctx, QualType &T,
+ 
+   assert((!IsAddressDiscriminatedArg || IsAddressDiscriminated <= 1) &&
+          "address discriminator arg should be either 0 or 1");
++
++  // The optional fourth argument is Apple's flag string. Only
++  // "authenticates-null-values" is defined, and it sets the bit upstream
++  // already carries in PointerAuthQualifier; anything else is a typo worth
++  // reporting rather than silently dropping.
++  bool AuthenticatesNullValues = false;
++  if (Attr.getNumArgs() >= 4) {
++    const Expr *FlagArg = Attr.getArgAsExpr(3);
++    if (const auto *Str = dyn_cast<StringLiteral>(
++            FlagArg->IgnoreParenImpCasts())) {
++      if (Str->getString() == "authenticates-null-values") {
++        AuthenticatesNullValues = true;
++      } else {
++        S.Diag(FlagArg->getExprLoc(),
++               diag::err_ptrauth_qualifier_invalid_target)
++            << T;
++        Attr.setInvalid();
++        return;
++      }
++    } else {
++      S.Diag(FlagArg->getExprLoc(), diag::err_ptrauth_qualifier_invalid_target)
++          << T;
++      Attr.setInvalid();
++      return;
++    }
++  }
++
+   PointerAuthQualifier Qual = PointerAuthQualifier::Create(
+       Key, IsAddressDiscriminated, ExtraDiscriminator,
+       PointerAuthenticationMode::SignAndAuth, /*IsIsaPointer=*/false,
+-      /*AuthenticatesNullValues=*/false);
++      AuthenticatesNullValues);
+   T = S.Context.getPointerAuthType(T, Qual);
+ }
+ 

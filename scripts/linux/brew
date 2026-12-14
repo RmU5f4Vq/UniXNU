@@ -1,0 +1,19 @@
+#!/bin/bash
+# brew(1) shim for building XNU on Linux.
+#
+# The macOS recipes ask `brew --prefix llvm` for one thing only: the directory that
+# holds llvm-objcopy, which they need for --remove-section on a Mach-O object. On
+# Linux that is the LLVM this toolchain builds, so answer with its prefix and leave
+# the callers' logic untouched. Any other formula is a bug worth reporting, not a
+# silent empty answer.
+set -u
+prefix="${UNIXNU_LLVM_PREFIX:-/opt/unixnu-linux/llvm}"
+if [ "${1:-}" = "--prefix" ]; then
+    shift
+    case "${1:-llvm}" in
+        llvm|llvm@*) echo "${prefix}"; exit 0 ;;
+        *) echo "brew: unknown formula ${1}" >&2; exit 1 ;;
+    esac
+fi
+echo "brew shim: only --prefix llvm is provided" >&2
+exit 1
