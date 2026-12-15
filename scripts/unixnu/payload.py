@@ -160,9 +160,14 @@ def build(ctx, kernel=None):
     if getattr(args, 'skip_setup', False):
         if not data:
             raise Error('--skip-setup edits the Data seed: pass the original one with --data-ramdisk FILE')
-        if not spec.get('skip_setup_tool'):
-            raise Error('board.toml [payload] has no skip_setup_tool')
-        data = skip_setup_seed(ctx, data, spec['skip_setup_tool'], [str(arg) for arg in spec.get('skip_setup_args', [])])
+        if spec.get('skip_setup_tool'):
+            data = skip_setup_seed(ctx, data, spec['skip_setup_tool'], [str(arg) for arg in spec.get('skip_setup_args', [])])
+        else:
+            # A board whose seed is already made past Setup (macOS: the data_seed_tool
+            # writes /private/var/db/.AppleSetupDone) has no payload-side tool to run.
+            # scripts/seed-data-skip-setup.py would not work there anyway: it rewrites
+            # the iOS preferences under /private/var/mobile, which macOS does not have.
+            print('skip-setup: the Data seed is already prepared; nothing to rewrite in the payload')
     addon = expand(args.gpu_addon) if getattr(args, 'gpu_addon', None) else None
     if addon and (not addon.is_file() or addon.read_bytes()[:8] != b'NGPUADD2'):
         raise Error(f'GPU addon not found or not made by scripts/make-gpu-addon.py: {addon}')
