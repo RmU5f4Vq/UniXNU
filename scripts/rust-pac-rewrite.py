@@ -390,6 +390,7 @@ def verify_tail_call_br(
     pc: int,
     reg: int,
     sym_start: int,
+    sym_end: int,
     sym_name: str,
     vmaddr: int,
     fileoff: int,
@@ -443,6 +444,15 @@ def verify_tail_call_br(
             return 'leaf_arg'
         if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 17:
             return 'outlined_tail_call'
+        # LLVM outlines a shared epilogue into _OUTLINED_FUNCTION_N and reaches it
+        # with a plain b; the block ends in `br Xn`. A callee-saved register there
+        # (x19..x28) is the tail-call target, not a jump-table index: the table form
+        # always carries its `add Xn, base, ...` inside the same block and is
+        # rejected by has_jt_add_before_br above. Requiring the branch to sit within
+        # the last two instructions of the block is what makes it inter-procedural.
+        if ('OUTLINED_FUNCTION_' in sym_name and 19 <= tracked <= 28
+                and pc >= sym_start and (sym_end - pc) <= 8):
+            return 'outlined_tail_call_callee_saved'
     return None
 
 
@@ -494,7 +504,7 @@ def rewrite_image_bytes(
                     raise RuntimeError(
                         f'FAIL-CLOSED: unverified jump-table-like add+br x{reg} at {pc:#x} in {name}'
                     )
-                tc_reason = verify_tail_call_br(data, pc, reg, address, name, vmaddr, fileoff)
+                tc_reason = verify_tail_call_br(data, pc, reg, address, sym_end, name, vmaddr, fileoff)
                 if tc_reason is None:
                     raise RuntimeError(
                         f'FAIL-CLOSED: unclassified br x{reg} at {pc:#x} in {name} [{address:#x}..{sym_end:#x})'
