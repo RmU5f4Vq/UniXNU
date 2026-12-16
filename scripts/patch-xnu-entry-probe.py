@@ -151,12 +151,9 @@ def kernel_symbols(kernel):
     table = {}
     for line in subprocess.run([nm, '-n', kernel], capture_output=True, text=True, check=True).stdout.splitlines():
         parts = line.split()
-        if len(parts) == 3:
-            try:
-                address = int(parts[0], 16)
-            except ValueError:
-                continue
-            table.setdefault(address, parts[2])
+        # A kernel collection prints a "Symbols for <entry>:" header per fileset entry.
+        if len(parts) == 3 and all(c in '0123456789abcdef' for c in parts[0]):
+            table.setdefault(int(parts[0], 16), parts[2])
     return table
 
 
@@ -197,10 +194,6 @@ def assemble_c(source, va, workdir, symbols):
     nm = tool('llvm-nm')
     # UNIXNU_UEFI is the Mu-Silicium checkout when the unixnu driver runs this script.
     font_dir = Path(os.environ.get('UNIXNU_UEFI') or ROOT / 'uefi-sheng') / 'Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib'
-    if not (font_dir / 'Font.h').is_file():
-        raise SystemExit('Panic screen requires Mu-Silicium FrameBufferSerialPortLib/Font.h; '
-                         'set --uefi PATH or [build] uefi in unixnu.local.toml '
-                         '(UNIXNU_UEFI for direct script calls)')
     obj, elf, binary = (workdir / name for name in ('panic.o', 'panic.elf', 'panic.bin'))
     definitions = []
     for macro, name, width in (('MAX_MEM', '_max_mem', 8),
@@ -218,6 +211,10 @@ def assemble_c(source, va, workdir, symbols):
         if not any(base <= text and text + 256 <= base + size for base, size, _, _ in SEGMENTS):
             raise SystemExit('Invalid _boot_progress_panic_text')
         definitions.append(f'-DPANIC_TEXT={text:#x}UL')
+        # Optional too: the board log's panic writer (package/BootLog.c), called once the text is complete.
+        flush = symbols.get('_boot_log_panic_flush')
+        if flush is not None:
+            definitions.append(f'-DPANIC_FLUSH={flush:#x}UL')
     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
                     '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',
                     *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
@@ -377,7 +374,6 @@ def main():
     parser.add_argument('--reset-before', action='store_true', help='reset at the call site before invoking SYMBOL (requires --reset-after)')
     parser.add_argument('--panic-screen', action='store_true', help='draw panic() messages on the screen')
     parser.add_argument('--no-reset', action='store_true', help='no reset probe at all')
-    parser.add_argument('--watchdog-wait', action='store_true', help='wait at kernel entry for the firmware watchdog, with a timed PSCI fallback')
     parser.add_argument('--occurrence', type=int, default=1, help='which call to SYMBOL (1 = first)')
     parser.add_argument('--in', dest='function', default='_arm_init', help='function that makes the call (default _arm_init)')
     args = parser.parse_args()
@@ -385,47 +381,6 @@ def main():
         raise SystemExit('--reset-before requires --reset-after')
     data = bytearray(args.kernel.read_bytes())
     load_segments(data)
-    if args.watchdog_wait:
-        if not 1 <= args.reset_delay <= 3600:
-            parser.error('--watchdog-wait requires --reset-delay in 1..3600')
-        entry = unixthread_pc(data)
-        cave = entry + 4
-        offset = file_offset(cave)
-        if struct.unpack_from('<I', data, file_offset(entry))[0] >> 26 != 0b000101:
-            raise SystemExit('Require the branch-only kernel entry')
-        source = f'''.text
-.global _start
-_start:
-  mrs x1, cntpct_el0
-  mrs x2, cntfrq_el0
-  mov x3, #{args.reset_delay}
-  madd x2, x2, x3, x1
-1:
-  isb
-  mrs x1, cntpct_el0
-  cmp x1, x2
-  b.lo 1b
-  movz w0, #0x0009
-  movk w0, #0x8400, lsl #16
-  mov x1, xzr
-  mov x2, xzr
-  mov x3, xzr
-  smc #0
-2:
-  wfe
-  b 2b
-'''
-        with tempfile.TemporaryDirectory() as tmp:
-            code = assemble(source, cave, {}, Path(tmp))
-        if len(code) > 0x100:
-            raise SystemExit('Watchdog probe exceeds the entry padding')
-        if len(data[offset:offset + len(code)]) != len(code) or any(data[offset:offset + len(code)]):
-            raise SystemExit('Kernel entry padding must be empty across the watchdog probe')
-        data[offset:offset + len(code)] = code
-        struct.pack_into('<I', data, file_offset(entry), branch(entry, cave))
-        args.kernel.write_bytes(data)
-        print(f'Watchdog wait at kernel entry; PSCI fallback after {args.reset_delay}s')
-        return
     kernel_names = rebase(args.kernel, data)
 
     def word(va):
@@ -453,7 +408,7 @@ _start:
         sites.append((AFTER_MMU_VA, 3, {'target': AFTER_MMU_VA + 4}))
         description = f'stage 3 reset {args.reset_delay} s after the MMU is on'
 
-    cave_used = {}
+    stage_end = {}
     with tempfile.TemporaryDirectory() as tmp:
         for site, stage, symbols in sites:
             source = RESET_BEFORE if (stage == 4 and args.reset_before) else SOURCES[stage].format(ticks=TIMEBASE * args.reset_delay)
@@ -461,23 +416,38 @@ _start:
             if len(code) > CAVE_SIZE:
                 raise SystemExit(f'Stage {stage} code is too large')
             data[file_offset(CAVES[stage]):file_offset(CAVES[stage]) + len(code)] = code
-            cave_used[stage] = len(code)
+            stage_end[stage] = CAVES[stage] + len(code)
     for site, stage, _ in sites:
         struct.pack_into('<I', data, file_offset(site), branch(site, CAVES[stage]))
     if args.panic_screen:
-        # Right after the last probe cave in use, so the padding is shared as tightly as possible.
-        # CAVE_SIZE is the slot stride, not the size of the code in it: the stage sources
-        # assemble well under it, and starting the screen a full slot later cost 0x60 bytes
-        # of padding that this kernel's layout does not have to spare.
-        last = max(sites, key=lambda s: CAVES[s[1]])
-        PANIC_CAVE = CAVES[last[1]] + ((cave_used[last[1]] + 3) & ~3)
-        if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(PANIC_CAVE_END)]):
+        # The zero run after the probe caves is 0x2a40 bytes on this layout, and the
+        # screen needs 0xa4f. Placing it right after the last cave left only 0xa40
+        # bytes below PANIC_CAVE_END, 15 short, so start at the beginning of the run
+        # instead and walk it whole: PANIC_CAVE_END is where the next kernel text page
+        # begins, not where the padding does.
+        def zero_run_start(from_va):
+            start = from_va
+            while True:
+                at = file_offset(start - 16)
+                if at < 0 or any(data[at:file_offset(start)]):
+                    return start
+                start -= 16
+
+        PANIC_CAVE = zero_run_start((max(stage_end.values()) + 15) & ~15)
+        cave_end = PANIC_CAVE_END
+        limit = PANIC_CAVE_END + 0x1000
+        while cave_end < limit:
+            at = file_offset(cave_end)
+            if at < 0 or at + 4 > len(data) or any(data[at:at + 4]):
+                break
+            cave_end += 4
+        if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(cave_end)]):
             raise SystemExit('panic() or the panic screen padding is not as expected')
         with tempfile.TemporaryDirectory() as tmp:
             code, load, entry = assemble_c(ROOT / 'scripts/xnu-panic-screen.c', PANIC_CAVE, Path(tmp), kernel_names)
             common_entry = panic_common_entry(Path(tmp), code, load)
-        if load + len(code) > PANIC_CAVE_END:
-            raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {PANIC_CAVE_END:#x}')
+        if load + len(code) > cave_end:
+            raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {cave_end:#x}')
         if any(data[file_offset(load):file_offset(load) + len(code)]):
             raise SystemExit(f'Padding at {load:#x} is not empty')
         data[file_offset(load):file_offset(load) + len(code)] = code
