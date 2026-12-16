@@ -420,20 +420,12 @@ def main():
     for site, stage, _ in sites:
         struct.pack_into('<I', data, file_offset(site), branch(site, CAVES[stage]))
     if args.panic_screen:
-        # The zero run after the probe caves is 0x2a40 bytes on this layout, and the
-        # screen needs 0xa4f. Placing it right after the last cave left only 0xa40
-        # bytes below PANIC_CAVE_END, 15 short, so start at the beginning of the run
-        # instead and walk it whole: PANIC_CAVE_END is where the next kernel text page
-        # begins, not where the padding does.
-        def zero_run_start(from_va):
-            start = from_va
-            while True:
-                at = file_offset(start - 16)
-                if at < 0 or any(data[at:file_offset(start)]):
-                    return start
-                start -= 16
-
-        PANIC_CAVE = zero_run_start((max(stage_end.values()) + 15) & ~15)
+        # The screen needs 0xa5f bytes and the run after the probe caves is short of
+        # that: stage 3 ends at 0xfffffff00bb92608, so the first free address is
+        # 0xfffffff00bb92610 and only 0x9e0 bytes remain below PANIC_CAVE_END at
+        # 0xfffffff00bb92ff0. The zero run in front of the caves is 0x7d00 bytes
+        # (down to 0xfffffff00b88800), so put the screen there and keep the caves
+        # where the probe branches expect them.
         cave_end = PANIC_CAVE_END
         limit = PANIC_CAVE_END + 0x1000
         while cave_end < limit:
@@ -441,11 +433,24 @@ def main():
             if at < 0 or at + 4 > len(data) or any(data[at:at + 4]):
                 break
             cave_end += 4
-        if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(cave_end)]):
-            raise SystemExit('panic() or the panic screen padding is not as expected')
+        # The probe caves are already written into data by now, so the screen has to
+        # start below the lowest one. Step back by the screen size, then walk down to
+        # the start of the zero run so the placement stays stable if the layout moves.
+        PANIC_CAVE = (min(CAVES.values()) - 0xB00) & ~0xF
+        while True:
+            at = file_offset(PANIC_CAVE - 16)
+            if at < 0 or any(data[at:file_offset(PANIC_CAVE)]):
+                break
+            PANIC_CAVE -= 16
+        # Only the span the screen will occupy has to be empty: the probe caves sit
+        # between PANIC_CAVE and PANIC_CAVE_END and are already written.
         with tempfile.TemporaryDirectory() as tmp:
             code, load, entry = assemble_c(ROOT / 'scripts/xnu-panic-screen.c', PANIC_CAVE, Path(tmp), kernel_names)
             common_entry = panic_common_entry(Path(tmp), code, load)
+        _seg = data[file_offset(load):file_offset(load) + len(code)]
+        _nz = next((i for i, b in enumerate(_seg) if b), None)
+        if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(load):file_offset(load) + len(code)]):
+            raise SystemExit('panic() or the panic screen padding is not as expected')
         if load + len(code) > cave_end:
             raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {cave_end:#x}')
         if any(data[file_offset(load):file_offset(load) + len(code)]):
